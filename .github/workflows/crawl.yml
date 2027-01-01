@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   crawl:
@@ -23,13 +23,6 @@ jobs:
         env:
           # SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           # SLACK_WEBHOOK_URL_FOR_GL: ${{ secrets.SLACK_WEBHOOK_URL_FOR_GL }}
+          TEST_MODE: "1"
           DISCORD_WEBHOOK_FOR_GL: ${{ secrets.DISCORD_WEBHOOK_FOR_GL }}
         run: python crawler.py
-
-      - name: Commit updated state
-        run: |
-          git config user.name "notice-bot"
-          git config user.email "bot@example.com"
-          git add seen_ids.json
-          git diff --staged --quiet || git commit -m "update seen notices"
-          git push
