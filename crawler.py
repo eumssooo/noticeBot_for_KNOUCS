@@ -5,11 +5,12 @@ import os
 import re
 
 SEEN_FILE = "seen_ids.json"
-WEBHOOKS = [
-    os.environ["SLACK_WEBHOOK_URL"],
-    os.environ["SLACK_WEBHOOK_URL_FOR_GL"]
+# 병행 운영: 값이 설정된 곳에만 전송
+SLACK_URLS = [
+    ("slack", os.environ.get("SLACK_WEBHOOK_URL")),
+    ("slack-gl", os.environ.get("SLACK_WEBHOOK_URL_FOR_GL")),
 ]
-# SLACK_WEBHOOK_URL = os.environ["SLACK_WEBHOOK_URL"]
+DISCORD_URL = os.environ.get("DISCORD_WEBHOOK_FOR_GL")
 
 # 여러 게시판 등록 - 여기에 원하는 게시판 추가
 BOARDS = [
@@ -31,15 +32,20 @@ HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
 def load_seen_ids():
-    if os.path.exists(SEEN_FILE):
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    return set()
+    """{공지 ID: 제목} 형태로 읽는다."""
+    if not os.path.exists(SEEN_FILE):
+        return {}
+    with open(SEEN_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    # 예전 형식(ID 목록)은 제목을 빈 값으로 변환
+    if isinstance(data, list):
+        return {notice_id: "" for notice_id in data}
+    return data
 
 
-def save_seen_ids(ids):
+def save_seen_ids(seen):
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(ids), f, ensure_ascii=False)
+        json.dump(seen, f, ensure_ascii=False, indent=2, sort_keys=True)
 
 
 def crawl_board(board):
@@ -91,16 +97,54 @@ def escape_slack_text(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def send_to_slack(board, notice):
-    title = escape_slack_text(notice["title"])
-    writer_part = f" · {escape_slack_text(notice['writer'])}" if notice.get("writer") else ""
-    payload = {
-        "text": f"{board['emoji']} *[{board['name']}]* <{notice['link']}|{title}>{writer_part}"
-    }
-    for webhook_url in WEBHOOKS:
-        requests.post(webhook_url, json=payload, timeout=10)
-        
+def send_notice(board, notice):
+    head = f"{board['emoji']}"
+    writer = f" · {notice['writer']}" if notice.get("writer") else ""
+    messages = []
+    for name, url in SLACK_URLS:
+        if not url:
+            continue
+        text = (f"{head} *[{board['name']}]* <{notice['link']}|{escape_slack_text(notice['title'])}>"
+                f"{escape_slack_text(writer)}")
+        messages.append((name, url, {"text": text}))
+    if DISCORD_URL:
+        content = f"{head} **[{board['name']}]** {notice['title']}{writer}\n<{notice['link']}>"
+        messages.append(("discord", DISCORD_URL, {"content": content, "allowed_mentions": {"parse": []}}))
+
+    sent = False
+    for name, url, payload in messages:
+        try:
+            requests.post(url, json=payload, timeout=10).raise_for_status()
+            sent = True
+        except requests.RequestException as e:
+            # 예외 메시지에는 웹훅 URL이 들어갈 수 있어 종류만 출력
+            print(f"[{name}] 전송 실패: {type(e).__name__}")
+    return sent
+
+
+def run_test():
+    """게시판별 맨 위 공지 1건을 [테스트]로 보낸다. seen_ids.json은 건드리지 않는다."""
+    ok = True
+    for board in BOARDS:
+        try:
+            notices = crawl_board(board)
+        except Exception as e:
+            print(f"[{board['name']}] 크롤링 실패: {e}")
+            ok = False
+            continue
+        test_board = {**board, "name": f"테스트 · {board['name']}"}
+        if not notices or not send_notice(test_board, notices[0]):
+            print(f"[{board['name']}] 테스트 실패 (공지 {len(notices)}건)")
+            ok = False
+    if not ok:
+        raise SystemExit(1)
+
+
 def main():
+    if os.environ.get("TEST_MODE"):
+        run_test()
+        return
+
     seen = load_seen_ids()
     first_run = len(seen) == 0
 
@@ -111,15 +155,17 @@ def main():
             print(f"[{board['name']}] 크롤링 실패: {e}")
             continue
 
+        # 이미 기록된 공지 중 제목이 비어 있으면 채운다
+        for n in notices:
+            if n["id"] in seen:
+                seen[n["id"]] = n["title"]
+
         new_notices = [n for n in notices if n["id"] not in seen]
 
-        # 첫 실행이면 스팸 방지를 위해 알림 없이 기록만
-        if not first_run:
-            for n in reversed(new_notices):
-                send_to_slack(board, n)
-
-        for n in new_notices:
-            seen.add(n["id"])
+        # 첫 실행이면 알림 없이 기록만, 아니면 전송에 성공한 것만 기록
+        for n in reversed(new_notices):
+            if first_run or send_notice(board, n):
+                seen[n["id"]] = n["title"]
 
     save_seen_ids(seen)
 
